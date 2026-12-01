@@ -6821,6 +6821,10 @@ took 3m1s
 
 ![Grafana 17:18:40: wieder 2 – voll abgesichert; CPU zeigt zwei getrennte Hügel (erst ph-node1, dann ph-node2)](./images/grafana-rolling-phase1-fertig-gruen.png)
 
+**Zeitraffer (8×, Bildschirmaufnahme 17:14:53–17:18:53, auf 30 s verdichtet):** „Replicas streamen“ springt zweimal auf gelb und zurück, die CPU-Hügel entstehen nacheinander, der Leader bleibt ph-node3.
+
+![Zeitraffer des rollierenden Updates Phase 1 in Grafana](./images/rolling-update-phase1.gif)
+
 **Gesamtbild 17:20 (Linienansicht, beide Neustarts im Zeitfenster):**
 
 ![Grafana 17:20: Übersicht über Phase 1 – zwei getrennte CPU-Hügel, zwei TPS-Artefakte, Leader durchgehend ph-node3, 2 – voll abgesichert](./images/grafana-rolling-phase1-uebersicht.png)
