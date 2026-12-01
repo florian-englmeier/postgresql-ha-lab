@@ -6868,6 +6868,167 @@ ansible patroni -m stat -a "path=/var/run/reboot-required"
 - **Woran sieht man `serial: 1` in Grafana?** → Zwei getrennte CPU-Hügel, „Replicas streamen“ nie 0.
 - **Warum zeigt TPS nach dem Neustart 30.000 ops/s?** → Zähler-Artefakt durch Neustart, keine echte Last.
 
+### 19.21 Rollierendes Update, Phase 2: Switchover per Playbook (Verifiziert 01.12.2026)
+
+**Warum:** Der Leader ph-node3 braucht ebenfalls den neuen Kernel und damit einen Reboot. Ein Neustart des Leaders würde einen **ungeplanten Failover** auslösen. Deshalb übergibt Phase 2 den Taktstock vorher **geplant** an eine frisch gepatchte Replica.
+
+#### Switchover vs. Failover
+
+| | **Switchover** (geplant) | **Failover** (ungeplant) |
+|---|---|---|
+| Auslöser | Mensch oder Playbook | Ausfall bzw. Leader-Schlüssel in etcd läuft ab |
+| Ablauf | Leader wartet, bis der Kandidat aufgeholt hat, fährt sauber herunter und gibt den Leader-Schlüssel selbst frei | Patroni wartet, bis die **TTL** (30 s) des Leader-Schlüssels abläuft, dann Wahl |
+| Schreibpause | **wenige Sekunden** (heute gemessen) | bei uns **≈ 35 s** (Failover unter Last, 19.10.2026) |
+| Datenverlust | keiner | bei asynchroner Replikation möglich |
+| alter Leader | kommt sauber als Replica zurück | braucht evtl. `pg_rewind` |
+
+**Bild:** Beim **Switchover** reicht der Dirigent den Taktstock **zwischen zwei Takten** an den Konzertmeister weiter. Beim **Failover** bricht er mitten im Satz zusammen, und das Orchester wartet, bis klar ist, dass er nicht mehr aufsteht.
+
+> **Merksatz:** **Geplante Wartung = immer Switchover. Failover wartet auf die TTL, Switchover nicht.**
+
+#### Fakten sammeln statt raten
+
+| Frage | Befehl | Ergebnis |
+|---|---|---|
+| Wo liegt die Patroni-Konfiguration? | `ansible ph-node3 -a "systemctl cat patroni"` | `ExecStart=/usr/local/bin/patroni /etc/patroni.yml`, `User=postgres` (Datei enthält Passwörter → `become` nötig); nebenbei sichtbar: `Wants=etcd.service` (Fix vom 20.10.) |
+| Wie heißen die Mitglieder? | `ansible ph-node3 -b -K -a "/usr/local/bin/patronictl -c /etc/patroni.yml list"` | Member-Namen = Hostnamen; Leader ph-node3, **TL 25**, beide Replicas `streaming`, Lag 0, gleiche LSN `6/6F0001B8` |
+| Welche Version? | `ansible ph-node3 -a "/usr/local/bin/patronictl version"` (ohne `-b`: braucht keine Konfiguration, *least privilege*) | **4.1.5** → Parameter `--leader` (`--master` gibt es seit 4.0 nicht mehr) |
+
+**Timeline nach Phase 1 unverändert bei 25:** Replica-Neustarts setzen die bestehende WAL-Geschichte fort. Die Timeline zählt nur **Leader-Wechsel** (Promote). **Bild:** die Nummer des Dirigentenwechsels im Programmheft. Ein Geiger, der kurz rausgeht, ändert sie nicht.
+
+> **Merksatz:** **Timeline +1 = Leader-Wechsel. Replica-Neustarts ändern die Timeline nicht.**
+
+#### Phase 2 in `playbooks/rolling-update.yml` (neuer Play, `- name:` ganz links)
+
+```yaml
+# Phase 2: geordnete Übergabe des Taktstocks
+- name: Phase 2 - Switchover weg vom Leader
+  hosts: leader
+  become: true
+  gather_facts: false
+  vars:
+    kandidat: "{{ groups['replicas'][0] }}"
+
+  tasks:
+    - name: Switchover auf eine frisch gepatchte Replica
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/patronictl
+          - -c
+          - /etc/patroni.yml
+          - switchover
+          - --leader
+          - "{{ inventory_hostname }}"
+          - --candidate
+          - "{{ kandidat }}"
+          - --force
+      register: switchover_out
+
+    - name: Ausgabe von patronictl anzeigen
+      ansible.builtin.debug:
+        var: switchover_out.stdout_lines
+
+    - name: Warten, bis der Kandidat Leader ist
+      ansible.builtin.uri:
+        url: "http://{{ hostvars[kandidat].ansible_host }}:8008/primary"
+        status_code: 200
+      register: neuer_leader
+      until: neuer_leader.status == 200
+      retries: 30
+      delay: 5
+      when: not ansible_check_mode
+```
+
+| Zeile | Bedeutung |
+|---|---|
+| `hosts: leader` | Laufzeit-Gruppe mit genau einem Host → der Switchover läuft garantiert **nur einmal**. `patronictl` würde auf jedem Patroni-Knoten funktionieren (es spricht über etcd und die REST-API), aber auf drei Knoten gäbe es drei Versuche. |
+| `vars: kandidat:` | eigene Play-Variable; `groups['replicas'][0]` = erste Replica der Laufzeit-Gruppe (heute ph-node1). Ausdrücklich gesetzt für Nachvollziehbarkeit im Log. |
+| `command` mit `argv:` | Befehl als Liste, jedes Wort ein Eintrag → nichts wird an Leerzeichen falsch zerlegt |
+| `--force` | keine Rückfrage („Are you sure?“), Ansible kann nicht tippen; ohne `--scheduled` sofort |
+| `hostvars[kandidat].ansible_host` | IP des **Kandidaten** (nicht des Hosts, auf dem der Play läuft); `hostvars` = alle Host-Variablen aus dem Inventory |
+| `when: not ansible_check_mode` | `ansible_check_mode` ist `true` bei `--check`. Im Probelauf gibt es keinen Switchover, also nicht 30-mal vergeblich warten. |
+
+#### Stellprobe
+
+```bash
+ansible-playbook playbooks/rolling-update.yml --check -K
+```
+
+- **Phase 1 jetzt idempotent:** `apt` `ok`, `Reboot nötig = False`, Neustart `skipping`. Das Playbook erkennt selbst, dass die Replicas fertig sind, und lässt sie in Ruhe.
+- **Phase 2:** Switchover `skipping` (`command` wird im Check-Modus nicht ausgeführt, gerade weil Ansible nicht weiß, was der Befehl tut), Ausgabe `[]`, Warten `skipping` (`when` greift). Phase 2 lief nur auf ph-node3.
+
+#### Der echte Switchover, 01.12.2026 17:43:06 (Dauer des ganzen Playbooks: 10 s)
+
+```bash
+ansible-playbook playbooks/rolling-update.yml -K
+```
+
+```text
+PLAY [Phase 2 - Switchover weg vom Leader] ****
+TASK [Switchover auf eine frisch gepatchte Replica] ****
+changed: [ph-node3]
+TASK [Ausgabe von patronictl anzeigen] ****
+ok: [ph-node3] => {
+    "switchover_out.stdout_lines": [
+        "Current cluster topology",
+        "| ph-node1 | 192.168.178.201 | Replica | streaming | 25 |  6/6F0001B8 |   0 | 6/6F0001B8 |   0 |",
+        "| ph-node2 | 192.168.178.202 | Replica | streaming | 25 |  6/6F0001B8 |   0 | 6/6F0001B8 |   0 |",
+        "| ph-node3 | 192.168.178.203 | Leader  | running   | 25 |             |     |            |     |",
+        "2026-12-01 17:43:06.51374 Successfully switched over to \"ph-node1\"",
+        "| ph-node1 | 192.168.178.201 | Leader  | running | 25 |             |     |            |     |",
+        "| ph-node2 | 192.168.178.202 | Replica | running | 25 |  6/700000A0 |   0 | 6/700000A0 |   0 |",
+        "| ph-node3 | 192.168.178.203 | Replica | stopped |    |     unknown |     |    unknown |     |"
+    ]
+}
+TASK [Warten, bis der Kandidat Leader ist] ****
+ok: [ph-node3]
+
+PLAY RECAP ****
+ph-node1 : ok=7  changed=1  failed=0  skipped=1
+ph-node2 : ok=7  changed=1  failed=0  skipped=1
+ph-node3 : ok=6  changed=2  failed=0  skipped=0
+```
+
+**Interpretation der Momentaufnahme direkt nach dem Wechsel:**
+
+- **ph-node1 `Leader`, noch TL 25:** befördert, die neue Timeline wird gerade angelegt.
+- **ph-node2 `running`, noch nicht `streaming`:** verbindet sich neu, jetzt mit ph-node1 als Quelle.
+- **ph-node3 `Replica`, `stopped`:** der alte Leader ist **sauber heruntergefahren** und startet gleich als Replica.
+- **Warte-Task `ok` beim ersten Versuch:** Der Wechsel dauerte nur wenige Sekunden.
+
+**Bild:** Der Dirigent hat übergeben und geht von der Bühne (`stopped`), der Konzertmeister steht am Pult, der zweite Geiger schaut gerade, wohin er jetzt blicken muss.
+
+#### Gegenprobe (auf ph-node1, `patronictl` funktioniert auf jedem Knoten)
+
+```bash
+ansible ph-node1 -b -K -a "/usr/local/bin/patronictl -c /etc/patroni.yml list"
+```
+
+```text
+| ph-node1 | 192.168.178.201 | Leader  | running   | 26 |            |   |            |   |
+| ph-node2 | 192.168.178.202 | Replica | streaming | 26 | 6/700001B8 | 0 | 6/700001B8 | 0 |
+| ph-node3 | 192.168.178.203 | Replica | streaming | 26 | 6/700001B8 | 0 | 6/700001B8 | 0 |
+```
+
+![patronictl list nach dem Switchover: ph-node1 Leader, TL 26, beide Replicas streaming, Lag 0](./images/ansible-rolling-phase2-patronictl-tl26.png)
+
+**Timeline 25 → 26**, wie vorhergesagt. Beide Replicas `streaming`, Lag 0, gleiche LSN.
+
+![Grafana 17:45: Aktueller Leader ph-node1, Leader-Status OK, 2 – voll abgesichert](./images/grafana-rolling-phase2-switchover-node1.png)
+
+Grafana: **„Aktueller Leader“ ph-node1**, Leader-Status **OK**, **„2 – voll abgesichert“**. Cache ph-node3 99,3 % (PostgreSQL dort als Replica neu gestartet, kalter Cache). Kleiner TPS-Ausschlag bei ph-node3 (~2.500 ops/s): wieder das Zähler-Artefakt nach dem Neustart von PostgreSQL. Lag-Panel zeigt jetzt ph-node2 und ph-node3 (die neuen Replicas von ph-node1).
+
+**Stand:** ph-node1 (Leader, TL 26) und ph-node2 auf Kernel 151; ph-node3 jetzt **Replica**, aber noch Kernel 149 mit `reboot-required` → **Phase 3**.
+
+**Kontrollfragen zu 19.21**
+- **Warum Switchover statt Leader einfach neu starten?** → Geplant, Sekunden statt ≈ 35 s, kein Datenverlust, alter Leader kommt sauber zurück.
+- **Warum ist ein Switchover schneller als ein Failover?** → Der Leader gibt den Schlüssel in etcd selbst frei; beim Failover muss erst die TTL ablaufen.
+- **Muss `patronictl` auf dem Leader laufen?** → Nein, es spricht über etcd und die REST-API. Im Playbook `hosts: leader`, damit es genau einmal läuft.
+- **Warum `--force`?** → Keine interaktive Rückfrage; Ansible kann nicht tippen.
+- **Was ist `hostvars`?** → Dictionary aller Host-Variablen; `hostvars[kandidat].ansible_host` = IP des Kandidaten.
+- **Was bewirkt `when: not ansible_check_mode`?** → Task wird im Probelauf übersprungen.
+- **Warum blieb die Timeline nach Phase 1 bei 25 und sprang nach Phase 2 auf 26?** → Timeline zählt nur Leader-Wechsel.
+
 ---
 
 ## Anhang — Metaphern zum Wiederholen
@@ -7049,3 +7210,6 @@ Jede Metapher in einer Zeile: **Fachbegriff → Metapher → kurze Erklärung.**
 | `/replica?lag=1MB` | **Geiger hat gestimmt und die Stelle in den Noten gefunden** | „200 = Replica und aufgeholt.“ |
 | zwei getrennte CPU-Hügel | **Spuren zweier Geiger, die nacheinander in die Werkstatt gingen** | „Sichtbarer Beweis für `serial: 1`.“ |
 | TPS-Ausschlag nach Neustart | **Zählwerk springt beim Neustart** | „Messartefakt, keine echte Last.“ |
+| Switchover | **Taktstock zwischen zwei Takten an den Konzertmeister reichen** | „Geplant, Sekunden, kein Datenverlust.“ |
+| Failover | **Dirigent bricht mitten im Satz zusammen, das Orchester wartet** | „Wartet auf die TTL, ≈ 35 s.“ |
+| Timeline | **Nummer des Dirigentenwechsels im Programmheft** | „+1 nur bei Leader-Wechsel, nicht bei Replica-Neustarts.“ |

@@ -63,4 +63,40 @@
       delay: 10
       check_mode: false
      
-     
+
+# Phase 2: geordnete Übergabe des Taktstocks
+- name: Phase 2 - Switchover weg vom Leader
+  hosts: leader
+  become: true
+  gather_facts: false
+  vars:
+    kandidat: "{{ groups['replicas'][0] }}"
+
+  tasks:
+    - name: Switchover auf eine frisch gepatchte Replica
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/patronictl
+          - -c
+          - /etc/patroni.yml
+          - switchover
+          - --leader
+          - "{{ inventory_hostname }}"
+          - --candidate
+          - "{{ kandidat }}"
+          - --force
+      register: switchover_out
+
+    - name: Ausgabe von patronictl anzeigen
+      ansible.builtin.debug:
+        var: switchover_out.stdout_lines
+
+    - name: Warten, bis der Kandidat Leader ist
+      ansible.builtin.uri:
+        url: "http://{{ hostvars[kandidat].ansible_host }}:8008/primary"
+        status_code: 200
+      register: neuer_leader
+      until: neuer_leader.status == 200
+      retries: 30
+      delay: 5
+      when: not ansible_check_mode     
