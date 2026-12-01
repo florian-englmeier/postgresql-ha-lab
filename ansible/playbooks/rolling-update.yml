@@ -46,3 +46,21 @@
     - name: Ergebnis anzeigen
       ansible.builtin.debug:
         msg: "{{ inventory_hostname }}: Reboot nötig = {{ reboot_flag.stat.exists }}"
+    
+    - name: Neustart, falls nötig
+      ansible.builtin.reboot:
+        reboot_timeout: 600
+        msg: "Rollierendes Update per Ansible"
+      when: reboot_flag.stat.exists
+
+    - name: Warten, bis die Replica wieder mitspielt
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}:8008/replica?lag=1MB"
+        status_code: 200
+      register: replica_check
+      until: replica_check.status == 200
+      retries: 30
+      delay: 10
+      check_mode: false
+     
+     

@@ -6712,6 +6712,160 @@ ph-node3 : ok=3  changed=1  unreachable=0  failed=0
 - **Woran erkennt man `serial` in der Ausgabe?** → Der Play-Kopf wiederholt sich pro Charge, unter jedem Task steht nur ein Host.
 - **Warum zeigt ph-node3 `changed=1`, obwohl er nicht gepatcht wurde?** → Das ist `group_by` (In-Memory-Inventory).
 
+### 19.20 Rollierendes Update, Phase 1 (Teil 2): Reboot + Warten auf `/replica`, erster echter Lauf (Verifiziert 01.12.2026)
+
+**Warum:** Installieren allein reicht nicht (19.18: installiert ≠ aktiv). Phase 1 muss die Replicas auch **neu starten** und darf erst weitermachen, wenn die gerade gestartete Replica **wieder vollwertig mitspielt**.
+
+#### „Erreichbar“ ist nicht „einsatzbereit“
+
+`ansible.builtin.reboot` startet den Knoten neu und wartet, bis Ansible wieder per SSH hineinkommt und der `test_command` (Standard `whoami`) läuft. Das ist dasselbe, was `ansible -m ping` prüft (19.9). Für Patroni fehlt danach aber noch eine ganze Kette:
+
+1. systemd startet `patroni.service` (und `etcd.service`),
+2. Patroni meldet sich bei etcd und erfährt seine Rolle (Replica),
+3. Patroni startet PostgreSQL im Replica-Modus,
+4. PostgreSQL verbindet sich mit dem Leader und **holt das verpasste WAL nach**,
+5. erst dann `streaming` mit Lag ≈ 0.
+
+**Bild:** Der Geiger sitzt wieder auf seinem Stuhl und sagt „Ja, bin da“ (SSH). Er muss aber noch auspacken (Patroni), stimmen (PostgreSQL) und die Stelle in den Noten finden (WAL aufholen).
+
+> **Merksatz:** **„Erreichbar“ ist nicht „einsatzbereit“.** Der Reboot-Task prüft SSH, die Rolle im Cluster prüfen wir selbst.
+
+#### Die zwei neuen Tasks (am Ende von Phase 1, 4 Leerzeichen eingerückt = Teil des Plays darüber)
+
+```yaml
+    - name: Neustart, falls nötig
+      ansible.builtin.reboot:
+        reboot_timeout: 600
+        msg: "Rollierendes Update per Ansible"
+      when: reboot_flag.stat.exists
+
+    - name: Warten, bis die Replica wieder mitspielt
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}:8008/replica?lag=1MB"
+        status_code: 200
+      register: replica_check
+      until: replica_check.status == 200
+      retries: 30
+      delay: 10
+      check_mode: false
+```
+
+| Zeile | Bedeutung |
+|---|---|
+| `ansible.builtin.reboot` | Neustart, dann warten bis SSH + `test_command` wieder gehen |
+| `reboot_timeout: 600` | so lange Geduld (Standardwert, bewusst sichtbar hingeschrieben); danach `failed` |
+| `msg:` | Meldung an angemeldete Benutzer beim Herunterfahren |
+| `when: reboot_flag.stat.exists` | nur neu starten, wenn der Zettel da ist |
+| `/replica?lag=1MB` | 200 nur, wenn Replica **und** höchstens 1 MB hinter dem Leader |
+| `until:` | Bedingung, bei der das Wiederholen aufhört |
+| `retries: 30` / `delay: 10` | bis zu 30 weitere Versuche im Abstand von 10 s = **max. 5 Minuten** |
+| `check_mode: false` | dieselbe Lektion wie in Phase 0: sonst wird `uri` im `--check` übersprungen, und `until` hat keinen `status` |
+
+| Patroni-Endpunkt | 200 wenn … | sonst |
+|---|---|---|
+| `/primary` | Knoten ist Leader | 503 |
+| `/replica` | Knoten läuft und ist Replica | 503 |
+| `/replica?lag=1MB` | zusätzlich Rückstand ≤ 1 MB | 503 |
+
+**Handbuch:** `ansible-doc ansible.builtin.reboot` (Parameter `reboot_timeout`, `test_command`). **Achtung:** Ein Modulname ist kein Shell-Befehl (`zsh: command not found: ansible.builtin.reboot`). Und **nie** `ansible patroni -m reboot` ad hoc ausprobieren: Das startet alle drei Knoten gleichzeitig neu, inklusive Leader, und etcd verliert die Mehrheit.
+
+**Stolperstein:** Beim Einfügen aus dem Chat rutschte eine Zeile der Anleitung mit in die Datei → YAML ungültig (`ParserError … line 66`). In nano: `Ctrl+_` (Gehe zu Zeile), `Ctrl+K` (Zeile ausschneiden).
+
+#### Stellprobe
+
+`ansible-playbook playbooks/rolling-update.yml --check -K`: Reboot-Task `changed` („würde neu starten“), Warte-Task `ok` **beim ersten Versuch** (nichts wurde neu gestartet, die Replica streamte). Nebenbei bewiesen: Die URL `/replica?lag=1MB` liefert bei einer gesunden Replica 200. Recap ph-node1/2 `ok=8 changed=3`, ph-node3 `ok=3 changed=1`.
+
+#### Der echte Lauf, 01.12.2026 ~17:15–17:18 (mit Grafana offen)
+
+```bash
+ansible-playbook playbooks/rolling-update.yml -K
+```
+
+**Vorhersage:** Leader bleibt ph-node3; „Replicas streamen“ zweimal gelb (1 von 2), nie rot; etcd behält die Mehrheit (2 von 3).
+
+**ph-node1 im Neustart:** Ansible wartet beim Task „Neustart, falls nötig“, Grafana zeigt **„1 – ohne Reserve“ (gelb)**, Leader ph-node3, CPU ph-node1 steigt (Paketinstallation).
+
+![Terminal: Phase 1 wartet beim Neustart von ph-node1](./images/ansible-rolling-phase1-reboot-node1-terminal.png)
+
+![Grafana 17:16:09: Replicas streamen 1 – ohne Reserve, Leader ph-node3](./images/grafana-rolling-phase1-reboot-node1-gelb.png)
+
+**ph-node1 zurück (~30 s später):** **„2 – voll abgesichert“ (grün)**, Cache ph-node1 99,4 % (kalter Cache nach Reboot), CPU ~85 % (Boot).
+
+![Grafana 17:16:32: ph-node1 zurück, 2 – voll abgesichert](./images/grafana-rolling-phase1-node1-zurueck-gruen.png)
+
+**ph-node2 im Neustart:** zweite Gelbphase.
+
+![Grafana 17:17:32: ph-node2 im Neustart, wieder 1 – ohne Reserve](./images/grafana-rolling-phase1-reboot-node2-gelb.png)
+
+![Terminal: ph-node1 fertig (Warte-Task ok ohne Wiederholung), zweite Charge mit ph-node2 läuft](./images/ansible-rolling-phase1-reboot-node2-terminal.png)
+
+**Ende des Laufs:**
+
+```text
+TASK [Neustart, falls nötig] ****
+changed: [ph-node2]
+
+TASK [Warten, bis die Replica wieder mitspielt] ****
+FAILED - RETRYING: [ph-node2]: Warten, bis die Replica wieder mitspielt (29 retries left).
+ok: [ph-node2]
+
+PLAY RECAP ****
+ph-node1 : ok=8  changed=3  unreachable=0  failed=0  skipped=0
+ph-node2 : ok=8  changed=3  unreachable=0  failed=0  skipped=0
+ph-node3 : ok=3  changed=1  unreachable=0  failed=0  skipped=0
+
+took 3m1s
+```
+
+![Terminal: PLAY RECAP, ph-node2 mit einem Wiederholungsversuch](./images/ansible-rolling-phase1-recap.png)
+
+![Grafana 17:18:40: wieder 2 – voll abgesichert; CPU zeigt zwei getrennte Hügel (erst ph-node1, dann ph-node2)](./images/grafana-rolling-phase1-fertig-gruen.png)
+
+**Gesamtbild 17:20 (Linienansicht, beide Neustarts im Zeitfenster):**
+
+![Grafana 17:20: Übersicht über Phase 1 – zwei getrennte CPU-Hügel, zwei TPS-Artefakte, Leader durchgehend ph-node3, 2 – voll abgesichert](./images/grafana-rolling-phase1-uebersicht.png)
+
+**Interpretation:**
+
+- **Kein einziger Leader-Wechsel**, Leader-Status durchgehend OK, nie rot. ✅
+- **ph-node1:** Warte-Task `ok` ohne Wiederholung. Als Ansible per SSH zurückkam, war die Replica schon `streaming` (wenig Schreiblast, kaum WAL nachzuholen). Patroni war schneller als SSH.
+- **ph-node2:** **ein** `FAILED - RETRYING`, nach 10 s `ok`. Genau der Fall, für den der Warte-Task da ist: Ohne ihn wäre Ansible fertig gewesen, bevor ph-node2 wieder mitspielte.
+- **CPU-Panel: zwei getrennte Hügel**, erst grün (ph-node1), dann gelb (ph-node2), **ohne Überlappung**. Das ist `serial: 1` + Warte-Task, sichtbar gemacht. Ohne `serial` lägen beide übereinander, und „Replicas streamen“ wäre auf 0 (rot) gefallen.
+- **TPS-Ausschläge auf ~30.000 ops/s** je einmal pro Neustart: **Messartefakt** (Zähler beginnt nach dem Neustart neu, `rate()` wertet den Sprung kurz falsch). Die CPU-Kurve zeigt keine entsprechende Last.
+- **Lag-Legende zeigt ph-node1/ph-node2 doppelt:** Nach dem Neustart kommt die Replica mit einer neuen Verbindung (neuer Prozess/Port) → Prometheus sieht eine neue Zeitreihe. Verschwindet, wenn die alte aus dem Zeitfenster läuft.
+- **Cache 99,2 %** auf beiden Replicas: kalter Cache nach Reboot, wärmt sich auf.
+
+> **Merksatz:** **`FAILED - RETRYING` ist kein Fehler, solange am Ende `ok` steht.**
+
+> **Merksatz:** **Zwei getrennte CPU-Hügel = rollierend. Ein gemeinsamer Hügel = beide gleichzeitig.**
+
+#### Gegenprobe
+
+```bash
+ansible patroni -a "uname -r"
+ansible patroni -m stat -a "path=/var/run/reboot-required"
+```
+
+| Knoten | Kernel laufend | `reboot-required` |
+|---|---|---|
+| ph-node1 | **6.8.0-151** | weg |
+| ph-node2 | **6.8.0-151** | weg |
+| ph-node3 (Leader) | 6.8.0-149 | **da**, `mtime` **26.11.2026 06:49:14** |
+
+**Auflösung aus 19.18:** Der nächste Timer-Lauf auf ph-node3 war für `Thu 2026-11-26 06:48:55` angekündigt; 19 s später wurde der Zettel angeheftet. Der Hausmeister hat Kernel 151 also am nächsten Morgen mit dem neuen Katalog auch auf ph-node3 installiert. **Katalog-Hypothese bestätigt.**
+
+**Nächster Schritt:** Phase 2 (Switchover weg von ph-node3 auf eine frisch gepatchte Replica) und Phase 3 (ehemaliger Leader rebooten).
+
+**Kontrollfragen zu 19.20**
+- **Woran erkennt `ansible.builtin.reboot`, dass der Knoten wieder oben ist?** → SSH-Anmeldung klappt und `test_command` (Standard `whoami`) läuft.
+- **Warum reicht das für Patroni nicht?** → Patroni muss starten, PostgreSQL als Replica hochfahren und WAL aufholen; erst dann `streaming`.
+- **Wie wartet man darauf?** → `uri` auf `/replica?lag=1MB` mit `until` / `retries` / `delay`.
+- **Wie lange wartet `retries: 30` + `delay: 10` höchstens?** → 300 s = 5 Minuten (plus erster Versuch).
+- **Was bedeutet `FAILED - RETRYING`?** → Ein Versuch, noch kein Fehler; erst nach dem letzten Versuch `failed`.
+- **Warum nie `ansible patroni -m reboot` ad hoc?** → Alle drei gleichzeitig, inklusive Leader, etcd ohne Mehrheit.
+- **Woran sieht man `serial: 1` in Grafana?** → Zwei getrennte CPU-Hügel, „Replicas streamen“ nie 0.
+- **Warum zeigt TPS nach dem Neustart 30.000 ops/s?** → Zähler-Artefakt durch Neustart, keine echte Last.
+
 ---
 
 ## Anhang — Metaphern zum Wiederholen
@@ -6888,3 +7042,8 @@ Jede Metapher in einer Zeile: **Fachbegriff → Metapher → kurze Erklärung.**
 | `uri` im `--check` übersprungen | **Inspizient darf bei der Stellprobe nicht sprechen** | „`check_mode: false` für reine Fragen.“ |
 | `serial: 1` bricht bei Fehler ab | **Schlüssel passt nicht, der zweite Geiger wird nicht losgeschickt** | „Schaden bleibt auf einen Knoten begrenzt.“ |
 | etcd 2 von 3 | **Gremium: fehlt einer, stimmen zwei gültig ab** | „3 vertragen 1 Ausfall, 4 auch nur 1, 5 vertragen 2.“ |
+| `reboot` + `whoami` | **Geiger sitzt wieder und sagt „Ja, bin da“** | „Erreichbar ist nicht einsatzbereit.“ |
+| `until` / `retries` / `delay` | **Dirigent wartet einen Takt und fragt noch einmal** | „`FAILED - RETRYING` ist Geduld, kein Fehler.“ |
+| `/replica?lag=1MB` | **Geiger hat gestimmt und die Stelle in den Noten gefunden** | „200 = Replica und aufgeholt.“ |
+| zwei getrennte CPU-Hügel | **Spuren zweier Geiger, die nacheinander in die Werkstatt gingen** | „Sichtbarer Beweis für `serial: 1`.“ |
+| TPS-Ausschlag nach Neustart | **Zählwerk springt beim Neustart** | „Messartefakt, keine echte Last.“ |
