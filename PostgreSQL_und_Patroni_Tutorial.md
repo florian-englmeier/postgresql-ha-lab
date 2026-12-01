@@ -6833,7 +6833,9 @@ took 3m1s
 - **CPU-Panel: zwei getrennte Hügel**, erst grün (ph-node1), dann gelb (ph-node2), **ohne Überlappung**. Das ist `serial: 1` + Warte-Task, sichtbar gemacht. Ohne `serial` lägen beide übereinander, und „Replicas streamen“ wäre auf 0 (rot) gefallen.
 - **TPS-Ausschläge auf ~30.000 ops/s** je einmal pro Neustart: **Messartefakt** (Zähler beginnt nach dem Neustart neu, `rate()` wertet den Sprung kurz falsch). Die CPU-Kurve zeigt keine entsprechende Last.
 - **Lag-Legende zeigt ph-node1/ph-node2 doppelt:** Nach dem Neustart kommt die Replica mit einer neuen Verbindung (neuer Prozess/Port) → Prometheus sieht eine neue Zeitreihe. Verschwindet, wenn die alte aus dem Zeitfenster läuft.
-- **Cache 99,2 %** auf beiden Replicas: kalter Cache nach Reboot, wärmt sich auf.
+- **Cache 99,2 %** auf beiden Replicas: kalter Cache nach Reboot, wärmt sich auf. **Um 17:23, also ~5 Minuten nach dem Lauf, wieder 100 %** auf allen drei Knoten.
+
+![Grafana 17:23: Cache-Hit-Ratio wieder 100 % auf allen Knoten, Normalzustand](./images/grafana-rolling-phase1-cache-warm.png)
 
 > **Merksatz:** **`FAILED - RETRYING` ist kein Fehler, solange am Ende `ok` steht.**
 
