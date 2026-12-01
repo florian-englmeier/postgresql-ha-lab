@@ -7029,6 +7029,161 @@ Grafana: **„Aktueller Leader“ ph-node1**, Leader-Status **OK**, **„2 – v
 - **Was bewirkt `when: not ansible_check_mode`?** → Task wird im Probelauf übersprungen.
 - **Warum blieb die Timeline nach Phase 1 bei 25 und sprang nach Phase 2 auf 26?** → Timeline zählt nur Leader-Wechsel.
 
+### 19.22 Rollierendes Update, Abschluss: Switchover nur wenn nötig, zweiter Lauf erledigt den ehemaligen Leader (Verifiziert 01.12.2026)
+
+**Ausgangslage nach 19.21:** ph-node1 Leader (TL 26), ph-node2 auf Kernel 151, **ph-node3 jetzt Replica**, aber noch Kernel 149 mit `reboot-required`. Geplant war eine eigene „Phase 3“ für den ehemaligen Leader.
+
+#### Das Problem: Phase 2 tauscht immer
+
+Ein zweiter Lauf des unveränderten Playbooks hätte so ausgesehen:
+
+| Phase | Was passiert wäre |
+|---|---|
+| 0 | `leader` = ph-node1, `replicas` = ph-node2, ph-node3 |
+| 1 | ph-node2 nichts zu tun; **ph-node3 Reboot** ✅ (genau das Gewünschte) |
+| 2 | `hosts: leader` → ph-node1, `kandidat` = ph-node2 → **Switchover ph-node1 → ph-node2**, TL 27 ❌ |
+
+Der zweite Switchover wäre **überflüssig** gewesen: ph-node1 läuft schon auf Kernel 151 und braucht keinen Neustart. Phase 2 fragte nicht, **ob** der Wechsel nötig ist.
+
+**Bild:** Dem Konzertmeister, der gerade mit frischen Saiten dirigiert, wird der Taktstock abgenommen, nur weil es so im Ablaufplan steht.
+
+> **Merksatz:** **Ein gutes Playbook ist nicht nur beim zweiten Lauf harmlos, es tut auch nur das, was nötig ist.** Ein Switchover gehört nur dazu, wenn der Leader selbst einen Neustart braucht.
+
+#### Die Lösung: Phase 2 schaut vorher auf das Pult des Dirigenten
+
+```yaml
+  tasks:
+    - name: Braucht der Leader einen Reboot?                 # NEU
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: leader_reboot
+
+    - name: Switchover auf eine frisch gepatchte Replica
+      ansible.builtin.command:
+        argv: [ ... unverändert ... ]
+      register: switchover_out
+      when: leader_reboot.stat.exists                        # NEU
+
+    - name: Ausgabe von patronictl anzeigen
+      ansible.builtin.debug:
+        var: switchover_out.stdout_lines
+      when: leader_reboot.stat.exists                        # NEU (siehe Stolperstein)
+
+    - name: Warten, bis der Kandidat Leader ist
+      ansible.builtin.uri: { ... unverändert ... }
+      when: not ansible_check_mode and leader_reboot.stat.exists   # GEÄNDERT
+```
+
+| Situation | Zettel auf dem Leader? | Switchover? |
+|---|---|---|
+| 1. Lauf 17:43 (ph-node3 Leader, Kernel 149) | ja | **ja** |
+| 2. Lauf 18:05 (ph-node1 Leader, Kernel 151) | nein | **nein** |
+
+**Folge: Eine eigene Phase 3 ist überflüssig.** Der alte Dirigent sitzt nach dem Switchover bei den Geigern, also schickt ihn der **zweite Lauf** in Phase 1 ganz normal in die Werkstatt. Den neuen Dirigenten lässt Phase 2 in Ruhe.
+
+> **Merksatz:** **Ein Playbook, das nur tut, was nötig ist, startet man einfach so oft, bis alles erledigt ist.** 1. Lauf: Replicas + Switchover. 2. Lauf: der ehemalige Leader.
+
+#### Stolperstein: `debug` auf das Ergebnis eines übersprungenen Tasks
+
+Stellprobe nach der ersten Änderung:
+
+```text
+TASK [Ausgabe von patronictl anzeigen] ****
+[WARNING]: Encountered 1 template error.
+error 1 - object of type 'dict' has no attribute 'stdout_lines'
+```
+
+Kein Fehler (`failed=0`), aber unsauber. Wird ein Task **wegen `--check`** übersprungen, speichert `register` eine leere Liste (Stellprobe 19.21: `[]`). Wird er **wegen `when`** übersprungen, gibt es **gar kein** `stdout_lines`. Lösung: Der Debug-Task bekommt **dieselbe Bedingung** wie der Task, dessen Ergebnis er anzeigt.
+
+> **Merksatz:** **Wer das Ergebnis eines bedingten Tasks benutzt, braucht dieselbe Bedingung.**
+
+**Stolperstein 2 (live):** Einmal versehentlich erneut mit `--check` gestartet und auf den Reboot gewartet. In Grafana passierte nichts (kein CPU-Hügel, durchgehend grün). Unterschied zum echten Lauf: nur das fehlende `--check` in der Befehlszeile.
+
+#### Stellprobe nach der Änderung
+
+ph-node3: `Reboot nötig = True` → Neustart würde laufen; ph-node1 (Leader): kein Zettel → **Switchover `skipping`**.
+
+#### Der zweite echte Lauf, 01.12.2026 ~18:04–18:06
+
+```bash
+ansible-playbook playbooks/rolling-update.yml -K
+```
+
+```text
+PLAY [Phase 1 - Replicas einzeln aktualisieren] ****
+...
+ok: [ph-node2] => { "msg": "ph-node2: Reboot nötig = False" }
+skipping: [ph-node2]                       (Neustart)
+...
+changed: [ph-node3]                        (Pakete aktualisieren)
+ok: [ph-node3] => { "msg": "ph-node3: Reboot nötig = True" }
+changed: [ph-node3]                        (Neustart)
+FAILED - RETRYING: [ph-node3]: Warten, bis die Replica wieder mitspielt (29 retries left).
+ok: [ph-node3]
+
+PLAY [Phase 2 - Switchover weg vom Leader] ****
+ok: [ph-node1]                             (Braucht der Leader einen Reboot?)
+skipping: [ph-node1]                       (Switchover)
+skipping: [ph-node1]                       (Ausgabe)
+skipping: [ph-node1]                       (Warten)
+
+PLAY RECAP ****
+ph-node1 : ok=4  changed=1  unreachable=0  failed=0  skipped=3
+ph-node2 : ok=7  changed=1  unreachable=0  failed=0  skipped=1
+ph-node3 : ok=8  changed=3  unreachable=0  failed=0  skipped=0
+```
+
+![Terminal: zweiter Lauf, ph-node3 neu gestartet (1 Wiederholung), Phase 2 komplett übersprungen](./images/ansible-rolling-lauf2-recap.png)
+
+![Grafana 18:05:52: ph-node3 im Neustart, 1 – ohne Reserve, Leader bleibt ph-node1](./images/grafana-rolling-lauf2-node3-gelb.png)
+
+![Grafana 18:06:11: wieder 2 – voll abgesichert, Cache ph-node3 99,4 %](./images/grafana-rolling-lauf2-fertig-gruen.png)
+
+- ph-node3: `apt` `changed` (normale Updates aus `noble-updates`; der Kernel lag seit 26.11. schon da), Reboot, **eine** Wiederholung, dann `ok`.
+- Grafana: einmal gelb, Leader **durchgehend ph-node1**, CPU-Hügel nur bei ph-node3, kalter Cache 99,4 %, TPS-Zähler-Artefakt nach dem Neustart.
+- **Phase 2 komplett übersprungen, keine Warnung mehr.**
+
+#### Gegenprobe: das Ziel ist erreicht
+
+```bash
+ansible patroni -a "uname -r"
+ansible patroni -m stat -a "path=/var/run/reboot-required"
+ansible ph-node1 -b -K -a "/usr/local/bin/patronictl -c /etc/patroni.yml list"
+```
+
+![Alle drei Knoten auf 6.8.0-151, kein reboot-required mehr](./images/ansible-rolling-gegenprobe-alle-151.png)
+
+![patronictl list: ph-node1 Leader, TL 26, beide Replicas streaming, Lag 0](./images/ansible-rolling-gegenprobe-tl26-final.png)
+
+| Knoten | Rolle | Kernel | `reboot-required` | TL | Lag |
+|---|---|---|---|---|---|
+| ph-node1 | Leader | **6.8.0-151** | weg | 26 | |
+| ph-node2 | Replica, streaming | **6.8.0-151** | weg | 26 | 0 |
+| ph-node3 | Replica, streaming | **6.8.0-151** | weg | 26 | 0 |
+
+**Timeline blieb bei 26:** Der zweite Lauf hat **keinen** Leader-Wechsel ausgelöst. Über den ganzen Tag genau **ein** Leader-Wechsel (25 → 26), und zwar der geplante.
+
+#### Bilanz des rollierenden Updates (01.12.2026)
+
+| Lauf | Zeit | Was | Leader-Wechsel |
+|---|---|---|---|
+| 1 | 17:15–17:18 (3 min) | ph-node1, ph-node2 neu gestartet | keiner |
+| 1b | 17:43 (10 s) | Switchover ph-node3 → ph-node1 | **einer, geplant** (TL 25 → 26) |
+| 2 | 18:04–18:06 | ph-node3 neu gestartet | keiner |
+
+**Bild:** Das ganze Orchester spielt auf neuen Saiten, und das Konzert wurde kein einziges Mal unterbrochen.
+
+**Für das Interview:** *„Mein Playbook ermittelt die Rollen zur Laufzeit über die Patroni-REST-API, patcht die Replicas einzeln mit `serial: 1` und wartet nach jedem Reboot über `/replica?lag=1MB`, bis sie wieder streamen. Den Leader übergibt es per `patronictl switchover`, aber nur, wenn er selbst einen Neustart braucht. Man startet es so oft, bis nichts mehr zu tun ist: Beim ersten Lauf Replicas und Switchover, beim zweiten der ehemalige Leader. Ergebnis im Lab: alle drei Knoten auf neuem Kernel, ein einziger geplanter Leader-Wechsel von wenigen Sekunden, kein Failover.“*
+
+**Mögliche Verbesserungen (später):** Playbook bricht ab, wenn vor dem Start nicht genau ein Leader und zwei streamende Replicas da sind (Vorabprüfung, `assert`); Kandidat nach geringstem Lag statt `[0]`; Tasks von Phase 1 per `include_tasks` wiederverwenden; Betriebslog-Eintrag automatisch schreiben.
+
+**Kontrollfragen zu 19.22**
+- **Warum hätte ein zweiter Lauf ohne Änderung einen unnötigen Switchover ausgelöst?** → Phase 2 lief bedingungslos auf dem jeweils aktuellen Leader.
+- **Woran erkennt Phase 2 jetzt, ob ein Switchover nötig ist?** → `stat` auf `/var/run/reboot-required` auf dem Leader, `when: leader_reboot.stat.exists`.
+- **Warum braucht man keine eigene Phase 3?** → Nach dem Switchover ist der alte Leader Replica; der zweite Lauf patcht ihn in Phase 1.
+- **Warum bekam der Debug-Task dieselbe Bedingung?** → Bei `when`-Überspringen gibt es kein `stdout_lines`.
+- **Woran erkennt man in `patronictl list`, dass der zweite Lauf keinen Wechsel gemacht hat?** → TL blieb bei 26.
+
 ---
 
 ## Anhang — Metaphern zum Wiederholen
@@ -7213,3 +7368,5 @@ Jede Metapher in einer Zeile: **Fachbegriff → Metapher → kurze Erklärung.**
 | Switchover | **Taktstock zwischen zwei Takten an den Konzertmeister reichen** | „Geplant, Sekunden, kein Datenverlust.“ |
 | Failover | **Dirigent bricht mitten im Satz zusammen, das Orchester wartet** | „Wartet auf die TTL, ≈ 35 s.“ |
 | Timeline | **Nummer des Dirigentenwechsels im Programmheft** | „+1 nur bei Leader-Wechsel, nicht bei Replica-Neustarts.“ |
+| Switchover nur bei `reboot-required` | **erst aufs Pult des Dirigenten schauen, ob dort „Saiten wechseln“ liegt** | „Nur tun, was nötig ist.“ |
+| zweiter Lauf statt Phase 3 | **der alte Dirigent sitzt jetzt bei den Geigern und geht ganz normal in die Werkstatt** | „So oft starten, bis nichts mehr zu tun ist.“ |
