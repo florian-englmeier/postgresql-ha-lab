@@ -6522,6 +6522,196 @@ Erwogen wurde, `unattended-upgrades` abzuschalten (Updates nur noch per Playbook
 - **Woran erkennt man in `history.log`, ob ein Mensch oder der Hausmeister installiert hat?** → `Commandline: /usr/bin/unattended-upgrade` vs. `Requested-By: <user>`.
 - **Warum bekam ph-node3 den Kernel nicht?** → Der Hausmeister lief, fand aber im Katalog (Paketlisten) nichts: „No packages found“.
 
+### 19.19 Rollierendes Update, Phase 1 (Teil 1): Pakete + Reboot-Prüfung, Stellprobe mit `--check` (Verifiziert 25.11.2026)
+
+**Warum:** Phase 1 ist der erste Play, der die Replicas wirklich patcht. Zuerst nur die halbe Phase (installieren und nachsehen, ob ein Reboot fällig ist), und das zuerst als **Stellprobe** mit `--check`. Der Reboot und das Warten auf `/replica` folgen in 19.20.
+
+**Was während des Reboots einer Replica passiert (Vorhersage + Auflösung):**
+- **Der Leader bleibt Leader.** Eine Replica, die weggeht, löst keine Wahl aus.
+- **Nur noch 1 Replica streamt**, Panel „Replicas streamen“ **gelb** (wie in der Generalprobe 20.10.: 2 → 1 gelb → 2). Kein Alarm, aber weniger Reserve.
+- **etcd behält die Mehrheit:** 3 Mitglieder, 1 weg, 2 von 3 = Mehrheit (`n // 2 + 1`). Bei zwei gleichzeitig ausgefallenen Knoten nur 1 von 3, keine Mehrheit; Patroni würde den Leader herabstufen.
+
+| etcd-Mitglieder | Mehrheit | verträgt Ausfälle |
+|---|---|---|
+| 3 | 2 | 1 |
+| 4 | 3 | **1** (vierter Knoten bringt keine zusätzliche Ausfallsicherheit) |
+| 5 | 3 | 2 |
+
+> **Merksatz:** **`serial: 1` schützt doppelt:** Es bleibt immer eine Replica als Reserve, und etcd behält seine Mehrheit.
+
+**`update` vs. `upgrade` (Rückfrage Flo):**
+
+| Shell (apt) | Bedeutung | Ansible (`ansible.builtin.apt`) |
+|---|---|---|
+| `apt update` | **Katalog** (Paketlisten) neu laden, installiert nichts | `update_cache: true` |
+| `apt upgrade` | vorhandene Pakete aktualisieren, keine neuen | `upgrade: yes` / `safe` |
+| `apt full-upgrade` / `apt-get dist-upgrade` | aktualisieren **und** neue Pakete zulassen (neuer Kernel!) | `upgrade: dist` |
+
+**Bild:** `update` = neuen Katalog holen, `upgrade` = bestellen und einbauen. `upgrade: dist` darf auch ein **neues Instrument** ins Orchester holen, denn ein neuer Kernel ist ein neues Paket (`linux-image-6.8.0-151-generic`), das ein vorsichtiges Upgrade zurückhalten (*kept back*) würde.
+
+> **Merksatz:** **`update` = Katalog, `upgrade` = Einbau.** In Ansible beides im selben `apt`-Task: `update_cache` + `upgrade`.
+
+**Handbuch offline: `ansible-doc`**
+
+```bash
+ansible-doc ansible.builtin.apt      # volle Doku (blättern wie man, Suche mit /upgrade, Ende mit q)
+ansible-doc -s ansible.builtin.apt   # -s = snippet: YAML-Gerüst mit allen Parametern
+```
+
+Online: docs.ansible.com (Modulseiten; `serial` und Fehlerverhalten unter *Controlling playbook execution: strategies and more*). Auswendig kann das niemand: **nachschlagen ist Profi-Verhalten.**
+
+**Phase 1 in `playbooks/rolling-update.yml`** (unter Phase 0, `- name:` ganz links, weil neuer Play):
+
+```yaml
+# Phase 1: Replicas einzeln patchen (Leader bleibt unberührt)
+- name: Phase 1 - Replicas einzeln aktualisieren
+  hosts: replicas
+  serial: 1
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: Pakete aktualisieren (inkl. neuer Kernel)
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+        upgrade: dist
+
+    - name: Ist ein Reboot fällig?
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_flag
+
+    - name: Ergebnis anzeigen
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }}: Reboot nötig = {{ reboot_flag.stat.exists }}"
+```
+
+| Zeile | Bedeutung |
+|---|---|
+| `hosts: replicas` | Laufzeit-Gruppe aus Phase 0, existiert nur, weil Phase 0 vorher in derselben Datei läuft |
+| `serial: 1` | Einzelabfertigung |
+| `become: true` | root für `apt` → beim Start `-K` |
+| `update_cache: true` | vorher Katalog laden (genau daran ist der Hausmeister auf ph-node3 gescheitert, 19.18) |
+| `cache_valid_time: 3600` | Katalog jünger als 1 h → nicht neu laden |
+| `upgrade: dist` | full-upgrade, neue Pakete erlaubt |
+
+#### Stolperstein 1: `uri` wird im `--check` übersprungen
+
+Erster Probelauf (`ansible-playbook playbooks/rolling-update.yml --check -K`):
+
+```text
+TASK [Patroni-REST-API fragen - bin ich der Leader?] ****
+skipping: [ph-node1]
+skipping: [ph-node2]
+skipping: [ph-node3]
+
+TASK [In dynamische Gruppe einsortieren (leader / replicas)] ****
+[ERROR]: ... Error while resolving value for 'key': object of type 'dict' has no attribute 'status'
+fatal: [ph-node1]: FAILED! ...
+```
+
+**Fehlerkette:** `uri` kann nicht wissen, ob eine HTTP-Anfrage etwas verändert, und wird im Check-Modus **übersprungen** → `register` speichert nur „übersprungen“, **ohne `status`** → `group_by` greift auf `leader_check.status` zu → Fehler auf allen Knoten → Phase 1 startet gar nicht. (Korrektur im Tutoring: Zuerst war behauptet worden, Phase 0 laufe im Check-Modus echt.)
+
+**Bild:** Der Inspizient soll fragen „Wer dirigiert heute?“, darf aber bei der Stellprobe nicht sprechen, und klebt dann Namensschilder ohne Antwort.
+
+**Lösung:** Task-Parameter **`check_mode: false`**, d. h. diesen Task auch im Probelauf wirklich ausführen. Unbedenklich, weil ein `GET` auf `/primary` nur fragt.
+
+```yaml
+    - name: Patroni-REST-API fragen - bin ich der Leader?
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}:8008/primary"
+        status_code: [200, 503]
+      register: leader_check
+      check_mode: false
+```
+
+`check_mode:` ist ein **Task-Parameter** (Ebene von `register`, `when`, `become`, 6 Leerzeichen), kein Modulparameter (nicht unter `uri:`).
+
+> **Merksatz:** **Im `--check` werden manche Module übersprungen. Wer deren `register` später braucht, setzt `check_mode: false`, aber nur bei Tasks, die garantiert nichts verändern.**
+
+#### Stolperstein 2: falsches sudo-Passwort zeigt das Sicherheitsverhalten von `serial`
+
+Zweiter Lauf, Tippfehler bei der Abfrage `BECOME password: <sudo-Passwort>`.
+
+```text
+PLAY [Phase 1 - Replicas einzeln aktualisieren] ****
+TASK [Pakete aktualisieren (inkl. neuer Kernel)] ****
+fatal: [ph-node1]: FAILED! => {"changed": false, "msg": "Task failed: Incorrect sudo password"}
+
+PLAY RECAP ****
+ph-node1 : ok=3  changed=1  failed=1
+ph-node2 : ok=3  changed=1  failed=0
+```
+
+**ph-node2 taucht in Phase 1 gar nicht auf.** Die erste Charge (*batch*) ist nur ph-node1; scheitert sie (1 von 1), bricht Ansible den Play ab, und die nächste Replica wird **nicht** angefasst.
+
+**Bild:** Der erste Geiger kommt nicht in die Werkstatt, weil der Schlüssel nicht passt. Der Dirigent schickt nicht auch noch den zweiten los, sondern hält an.
+
+> **Merksatz:** **Mit `serial: 1` stoppt ein Fehler beim ersten Host den Rest des Plays.** Der Schaden bleibt auf einen Knoten begrenzt.
+
+#### Echte Ausgabe der Stellprobe
+
+```bash
+ansible-playbook playbooks/rolling-update.yml --check -K
+```
+
+```text
+PLAY [Phase 0 - Rollen ermitteln] ****
+TASK [Patroni-REST-API fragen - bin ich der Leader?] ****
+ok: [ph-node2]
+ok: [ph-node1]
+ok: [ph-node3]
+TASK [In dynamische Gruppe einsortieren (leader / replicas)] ****
+changed: [ph-node1]
+changed: [ph-node2]
+changed: [ph-node3]
+TASK [Ergebnis anzeigen] ****
+ok: [ph-node1] => { "msg": "ph-node1 -> ['patroni', 'replicas']" }
+ok: [ph-node2] => { "msg": "ph-node2 -> ['patroni', 'replicas']" }
+ok: [ph-node3] => { "msg": "ph-node3 -> ['leader', 'patroni']" }
+
+PLAY [Phase 1 - Replicas einzeln aktualisieren] ****
+TASK [Pakete aktualisieren (inkl. neuer Kernel)] ****
+changed: [ph-node1]
+TASK [Ist ein Reboot fällig?] ****
+ok: [ph-node1]
+TASK [Ergebnis anzeigen] ****
+ok: [ph-node1] => { "msg": "ph-node1: Reboot nötig = True" }
+
+PLAY [Phase 1 - Replicas einzeln aktualisieren] ****
+TASK [Pakete aktualisieren (inkl. neuer Kernel)] ****
+changed: [ph-node2]
+TASK [Ist ein Reboot fällig?] ****
+ok: [ph-node2]
+TASK [Ergebnis anzeigen] ****
+ok: [ph-node2] => { "msg": "ph-node2: Reboot nötig = True" }
+
+PLAY RECAP ****
+ph-node1 : ok=6  changed=2  unreachable=0  failed=0
+ph-node2 : ok=6  changed=2  unreachable=0  failed=0
+ph-node3 : ok=3  changed=1  unreachable=0  failed=0
+```
+
+**Interpretation:**
+
+- **ph-node3 (Leader) taucht in Phase 1 nicht auf.** Die Weiche aus Phase 0 funktioniert.
+- **`serial: 1` sichtbar:** Der Play-Kopf `PLAY [Phase 1 …]` erscheint **zweimal**, einmal pro Charge. Erst laufen alle drei Tasks für ph-node1, dann alle drei für ph-node2. In Phase 0 dagegen stehen alle Hosts unter jedem Task.
+- **`apt` meldet `changed`** = „würde ändern“ (Check-Modus, nichts installiert). Der Hausmeister installiert nur Sicherheitsupdates; offen sind also z. B. Pakete aus `noble-updates`.
+- **`stat` läuft auch im Check-Modus** (`ok`): Es liest nur und unterstützt den Probelauf, deshalb kein `check_mode: false` nötig.
+- **`Reboot nötig = True`** auf beiden Replicas: der Zettel von heute früh (19.18).
+- **RECAP:** ph-node1/2 `ok=6` (3 aus Phase 0 + 3 aus Phase 1), ph-node3 `ok=3` (nur Phase 0). `changed=1` bei ph-node3 = `group_by`.
+
+**Kontrollfragen zu 19.19**
+- **Unterschied `update_cache` und `upgrade`?** → Katalog laden vs. Pakete einbauen.
+- **Warum `upgrade: dist` für Kernel-Updates?** → Neuer Kernel = neues Paket; ein vorsichtiges Upgrade hält ihn zurück.
+- **Wo schlägt man Modulparameter nach?** → `ansible-doc <modul>`, `-s` für ein YAML-Gerüst.
+- **Warum scheiterte Phase 0 im `--check`, und wie behebt man es?** → `uri` wird übersprungen, `register` ohne `status`; `check_mode: false` am `uri`-Task.
+- **Ist `check_mode: false` gefährlich?** → Nur bei Tasks, die etwas ändern. Ein `GET` fragt nur.
+- **Was passiert mit `serial: 1`, wenn der erste Host scheitert?** → Der Play bricht ab, die nächste Replica wird nicht angefasst.
+- **Woran erkennt man `serial` in der Ausgabe?** → Der Play-Kopf wiederholt sich pro Charge, unter jedem Task steht nur ein Host.
+- **Warum zeigt ph-node3 `changed=1`, obwohl er nicht gepatcht wurde?** → Das ist `group_by` (In-Memory-Inventory).
+
 ---
 
 ## Anhang — Metaphern zum Wiederholen
@@ -6693,3 +6883,8 @@ Jede Metapher in einer Zeile: **Fachbegriff → Metapher → kurze Erklärung.**
 | Paketlisten (`apt-daily`) | **Lieferkatalog** | „Ohne neuen Katalog findet der Hausmeister nichts.“ |
 | `/var/run/reboot-required` | **Zettel am Notenpult** | „Neue Saiten liegen bereit, Umbau steht aus.“ |
 | installiert ≠ aktiv | **Saiten auf dem Pult vs. aufgezogen** | „Wirkt erst nach Neustart bzw. Reboot.“ |
+| `update` / `upgrade` | **Katalog holen** / **bestellen und einbauen** | „`update_cache` + `upgrade` im selben `apt`-Task.“ |
+| `upgrade: dist` | **darf auch ein neues Instrument ins Orchester holen** | „Neuer Kernel = neues Paket.“ |
+| `uri` im `--check` übersprungen | **Inspizient darf bei der Stellprobe nicht sprechen** | „`check_mode: false` für reine Fragen.“ |
+| `serial: 1` bricht bei Fehler ab | **Schlüssel passt nicht, der zweite Geiger wird nicht losgeschickt** | „Schaden bleibt auf einen Knoten begrenzt.“ |
+| etcd 2 von 3 | **Gremium: fehlt einer, stimmen zwei gültig ab** | „3 vertragen 1 Ausfall, 4 auch nur 1, 5 vertragen 2.“ |

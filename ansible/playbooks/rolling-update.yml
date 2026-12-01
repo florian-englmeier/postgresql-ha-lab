@@ -14,6 +14,7 @@
         url: "http://{{ ansible_host }}:8008/primary"
         status_code: [200, 503]
       register: leader_check
+      check_mode: false
 
     - name: In dynamische Gruppe einsortieren (leader / replicas)
       ansible.builtin.group_by:
@@ -22,3 +23,26 @@
     - name: Ergebnis anzeigen
       ansible.builtin.debug:
         msg: "{{ inventory_hostname }} -> {{ group_names }}"
+
+# Phase 1: Replicas einzeln patchen (Leader bleibt unberührt)
+- name: Phase 1 - Replicas einzeln aktualisieren
+  hosts: replicas
+  serial: 1
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: Pakete aktualisieren (inkl. neuer Kernel)
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+        upgrade: dist
+
+    - name: Ist ein Reboot fällig?
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_flag
+
+    - name: Ergebnis anzeigen
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }}: Reboot nötig = {{ reboot_flag.stat.exists }}"
