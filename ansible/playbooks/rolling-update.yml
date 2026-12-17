@@ -24,6 +24,30 @@
       ansible.builtin.debug:
         msg: "{{ inventory_hostname }} -> {{ group_names }}"
 
+# Vorabprüfung: nur weitermachen, wenn der Cluster gesund ist
+# (genau ein Leader, zwei Replicas im Zustand "streaming")
+- name: Vorabprüfung - Cluster gesund?
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  tasks:
+    - name: Cluster-Status vom Leader holen
+      ansible.builtin.uri:
+        url: "http://{{ hostvars[groups['leader'][0]].ansible_host }}:8008/cluster"
+        return_content: true
+      register: cluster
+      check_mode: false
+
+    - name: Genau ein Leader und zwei streamende Replicas
+      ansible.builtin.assert:
+        that:
+          - groups['leader'] | default([]) | length == 1
+          - cluster.json.members | selectattr('role', 'eq', 'leader') | list | length == 1
+          - cluster.json.members | selectattr('role', 'ne', 'leader') | selectattr('state', 'eq', 'streaming') | list | length == 2
+        fail_msg: "Vorabprüfung fehlgeschlagen: erwartet 1 Leader und 2 streamende Replicas."
+        success_msg: "Cluster gesund: 1 Leader, 2 Replicas streamen."
+
 # Phase 1: Replicas einzeln patchen (Leader bleibt unberührt)
 - name: Phase 1 - Replicas einzeln aktualisieren
   hosts: replicas
