@@ -116,7 +116,7 @@ Statt dreimal einloggen ein Befehl vom Mac als Steuerknoten: `ansible-playbook p
 | **Pi-hole** | Lokaler DNS: `pg-vip.home.arpa` → VIP |
 | **Proxmox VE** | Virtualisierungsplattform für die 3 Cluster-Knoten |
 | **Ubuntu Server** | 24.04 LTS, je Knoten |
-| **Ansible** | `ansible-core` 2.22 (Paket 15.0.0, per pipx) auf dem Mac als Steuerknoten; Inventory, Konfiguration und Playbooks unter [`ansible/`](./ansible/) — Stufe 1 in Arbeit (Vorabprüfung für das rollierende Update geschrieben, Test ausstehend) |
+| **Ansible** | `ansible-core` 2.22 (Paket 15.0.0, per pipx) auf dem Mac als Steuerknoten; Inventory, Konfiguration und Playbooks unter [`ansible/`](./ansible/) — Stufe 1 in Arbeit (rollierendes Update mit Vorabprüfung getestet) |
 
 ---
 
@@ -214,7 +214,8 @@ Jeder etcd-Knoten braucht zwei getrennte Adressen:
   - ✅ Erstes verändernde Playbook `pakete.yml` (25.11.2026): `become` + `-K`, Probelauf `--check` mit Gegenprobe (`which tree` → `rc=1`), echter Lauf gelb, zweiter Lauf grün mit `changed=0` — Idempotenz nachgewiesen
   - ✅ Rollierendes Update `rolling-update.yml`, Phase 0 + 1 (25.11.–01.12.2026): Rollen zur Laufzeit (`uri` + `group_by`), Replicas einzeln (`serial: 1`) patchen und neu starten, Warten auf `/replica?lag=1MB`; vorher `unattended-upgrades` untersucht (Kernel installiert, Neustart offen). Erster echter Lauf: 3 min, kein Leader-Wechsel
   - ✅ Phase 2 Switchover per Playbook (01.12.2026): nur wenn der Leader `reboot-required` hat; zweiter Lauf patcht den ehemaligen Leader → alle drei Knoten auf Kernel 6.8.0-151, TL 25 → 26, kein Failover
-  - 🧪 Vorabprüfung (`assert`: genau ein Leader, zwei streamende Replicas) für `rolling-update.yml` geschrieben (17.12.2026), Test am Mac ausstehend; als Nächstes Playbook für Grundpakete, Benutzer und SSH-Schlüssel, Verteilen von Backup-Skripten und Cronjobs, Prüfung der PostgreSQL-Erreichbarkeit. Updates rollierend: Replicas zuerst, Leader erst nach `patronictl switchover`. Bewusst **kein** Neuaufbau von Patroni mit Ansible
+  - ✅ Vorabprüfung (`assert`: genau ein Leader, zwei streamende Replicas) für `rolling-update.yml` (17.12.2026): Probelauf `--check -K` grün, `failed=0`, 12 s; Stolperstein `Incorrect sudo password` zeigte nebenbei, dass `serial: 1` nach einem gescheiterten Durchgang das ganze Playbook stoppt
+  - ⏭️ als Nächstes: Playbook für Grundpakete, Benutzer und SSH-Schlüssel, Verteilen von Backup-Skripten und Cronjobs, Prüfung der PostgreSQL-Erreichbarkeit. Updates rollierend: Replicas zuerst, Leader erst nach `patronictl switchover`. Bewusst **kein** Neuaufbau von Patroni mit Ansible
 - [ ] 🔴 **TLS Etappe 1 — Datenbankverbindungen verschlüsseln:** eigene CA, Server-Zertifikate für alle drei Knoten, `ssl = on` per `patronictl edit-config`, `hostssl` in `pg_hba.conf`, `postgres_exporter` von `sslmode=disable` auf verschlüsselte Verbindung umstellen. Rollierend, ohne Leader-Wechsel am Ende
 - [ ] 🔴 **TLS Etappe 2 — Cluster-Kommunikation verschlüsseln:** etcd Peer- und Client-Verkehr sowie Patroni-REST-API auf HTTPS, HAProxy-Health-Check auf HTTPS umstellen. Knoten für Knoten, mit Quorum-Prüfung nach jedem Schritt (`etcdctl endpoint health`), weil ein Fehler bei etcd die Leader-Wahl kosten kann
 - [ ] Zentrales WAL-Archiv mit Aufbewahrungsregel (pgBackRest) und `restore_command` — Befund 20.10.2026: lokales Archiv lief auf dem Leader zweimal fast voll; PITR bis dahin bewusst ausgesetzt (nur Testdaten)
