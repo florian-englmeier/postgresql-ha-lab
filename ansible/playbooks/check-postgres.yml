@@ -1,0 +1,41 @@
+---
+# Prüft, ob PostgreSQL Verbindungen annimmt
+# 1. direkt auf jedem Datenknoten (Port 5432)
+# 2. über die VIP und HAProxy (Port 5000), so wie eine Anwendung
+
+- name: PostgreSQL direkt auf jedem Knoten
+  hosts: patroni
+  gather_facts: false
+  vars:
+    pg_isready: /usr/lib/postgresql/16/bin/pg_isready
+
+  tasks:
+    - name: pg_isready gegen die eigene IP
+      ansible.builtin.command:
+        argv: ["{{ pg_isready }}", "-h", "{{ ansible_host }}", "-p", "5432"]
+      register: direkt
+      changed_when: false
+      check_mode: false
+
+    - name: Ergebnis anzeigen
+      ansible.builtin.debug:
+        msg: "{{ direkt.stdout }}"
+
+- name: PostgreSQL über die VIP (Weg der Anwendung)
+  hosts: patroni
+  gather_facts: false
+  run_once: true
+  vars:
+    pg_isready: /usr/lib/postgresql/16/bin/pg_isready
+
+  tasks:
+    - name: pg_isready gegen pg-vip.home.arpa:5000
+      ansible.builtin.command:
+        argv: ["{{ pg_isready }}", "-h", "pg-vip.home.arpa", "-p", "5000"]
+      register: vip
+      changed_when: false
+      check_mode: false
+
+    - name: Ergebnis anzeigen
+      ansible.builtin.debug:
+        msg: "{{ vip.stdout }}"
